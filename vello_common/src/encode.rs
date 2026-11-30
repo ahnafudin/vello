@@ -959,6 +959,10 @@ impl EncodeExt for BlurredRoundedRectangle {
 
         // To avoid divide by 0; potentially should be a bigger number for antialiasing.
         let std_dev = self.std_dev.max(1e-6);
+        // The erf kernel's width is sqrt(2) times the Gaussian standard deviation.
+        // Its corner radii and eccentricity correction use that same width.
+        #[cfg(feature = "ahcut")]
+        let std_dev = std_dev * core::f32::consts::SQRT_2;
 
         let min_edge = width.min(height);
         let rmax = 0.5 * min_edge;
