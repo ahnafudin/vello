@@ -24,8 +24,9 @@ impl core::fmt::Display for GaussianXYError {
     }
 }
 
-/// Maps a diagonal covariance through `transform` when it stays diagonal (scales, translations and quarter turns);
-/// the axes are never averaged.
+/// Maps a diagonal covariance through `transform` when the transformed covariance stays diagonal, so two axis
+/// passes represent it exactly: scales, translations and quarter turns, and any transform whose correlation term
+/// vanishes (a rotated isotropic blur, a skew of a one-axis blur). The axes are never averaged.
 pub fn transform_sigma(sigma: [f32; 2], transform: &Affine) -> Result<[f32; 2], GaussianXYError> {
     if sigma.iter().any(|v| !v.is_finite() || *v < 0.0) {
         return Err(GaussianXYError::InvalidSigma);
@@ -34,14 +35,31 @@ pub fn transform_sigma(sigma: [f32; 2], transform: &Affine) -> Result<[f32; 2], 
     if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
         return Err(GaussianXYError::UnsupportedTransform);
     }
-    // Rotations of a quarter turn come with rounding error in the zero coefficients.
+    // `eps` bounds both the quarter-turn zero coefficients and, in the covariance branch, the dropped correlation.
     let eps = 1e-6;
     let result = if b.abs() < eps && c.abs() < eps && a != 0.0 && d != 0.0 {
         [f64::from(sigma[0]) * a.abs(), f64::from(sigma[1]) * d.abs()]
     } else if a.abs() < eps && d.abs() < eps && b != 0.0 && c != 0.0 {
         [f64::from(sigma[1]) * c.abs(), f64::from(sigma[0]) * b.abs()]
     } else {
-        return Err(GaussianXYError::UnsupportedTransform);
+        // Where the coefficient branches do not fit (#1524): map the full covariance and accept it only when it
+        // stays diagonal, so the two axis passes are still exact. For M = [[a, c], [b, d]] and the user-space
+        // diagonal Σ = diag(σx², σy²), Σ′ = M·Σ·Mᵀ has off-diagonal Σ′xy = ab·σx² + cd·σy². A singular M (det 0)
+        // collapses an axis and stays refused.
+        if a * d - b * c == 0.0 {
+            return Err(GaussianXYError::UnsupportedTransform);
+        }
+        let (sx2, sy2) = (f64::from(sigma[0]).powi(2), f64::from(sigma[1]).powi(2));
+        let sxx = a * a * sx2 + c * c * sy2;
+        let syy = b * b * sx2 + d * d * sy2;
+        let sxy = a * b * sx2 + c * d * sy2;
+        // `sxx.sqrt() * syy.sqrt()`, not `(sxx * syy).sqrt()`: the product overflows to infinity once both
+        // diagonals pass ~1e154, which would admit any correlation.
+        if sxy.abs() <= eps * (sxx.sqrt() * syy.sqrt()) {
+            [sxx.sqrt(), syy.sqrt()]
+        } else {
+            return Err(GaussianXYError::UnsupportedTransform);
+        }
     };
     if result.iter().any(|v| !v.is_finite()) {
         return Err(GaussianXYError::InvalidSigma);
@@ -117,6 +135,40 @@ mod tests {
         assert_eq!(
             transform_sigma([-1.0, 0.0], &Affine::IDENTITY),
             Err(GaussianXYError::InvalidSigma)
+        );
+    }
+
+    #[test]
+    fn covariance_branch_admits_diagonal_results_exactly_and_refuses_the_rest() {
+        // #1524. A rotated isotropic blur maps exactly: a diagonal covariance with equal axes is invariant
+        // under rotation, so the transformed covariance stays diagonal and the two axis passes are exact.
+        let iso = transform_sigma([2.0, 2.0], &Affine::rotate(0.3)).unwrap();
+        assert!((iso[0] - 2.0).abs() < 1e-5 && (iso[1] - 2.0).abs() < 1e-5);
+        // tan(15 degrees). A skewX of a one-axis blur keeps the covariance diagonal (off-diagonal 0), exact.
+        let t = 0.267_949_192_431_122_7;
+        assert_eq!(
+            transform_sigma([12.0, 0.0], &Affine::new([1.0, 0.0, t, 1.0, 0.0, 0.0])),
+            Ok([12.0, 0.0])
+        );
+        // A skewY of the same one-axis blur tilts the covariance off the axes, so it is refused.
+        assert_eq!(
+            transform_sigma([12.0, 0.0], &Affine::new([1.0, t, 0.0, 1.0, 0.0, 0.0])),
+            Err(GaussianXYError::UnsupportedTransform)
+        );
+        // A singular transform (det 0) collapses an axis and stays refused.
+        assert_eq!(
+            transform_sigma([12.0, 12.0], &Affine::new([1.0, 2.0, 2.0, 4.0, 0.0, 0.0])),
+            Err(GaussianXYError::UnsupportedTransform)
+        );
+        // The collage starter's anisotropic blur under its 10-degree fly rotation stays refused (#1521).
+        assert_eq!(
+            transform_sigma([34.0, 3.4], &Affine::rotate(core::f64::consts::PI / 18.0)),
+            Err(GaussianXYError::UnsupportedTransform)
+        );
+        // #1524 F-1: huge diagonals must not overflow the tolerance to infinity and admit a tilted covariance.
+        assert_eq!(
+            transform_sigma([2.0, 1.0], &(Affine::scale(1e100) * Affine::rotate(0.3))),
+            Err(GaussianXYError::UnsupportedTransform)
         );
     }
 
