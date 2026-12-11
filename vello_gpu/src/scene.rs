@@ -56,6 +56,9 @@ pub(crate) struct RecordedPath {
     pub(crate) strips: Range<usize>,
     /// Paint applied to the path.
     pub(crate) paint: Paint,
+    /// The tile-snapped bounds of the rectangle the path is, when it is one (behind `ahcut`); its
+    /// strips can reach one tile past them.
+    pub(crate) rect_bounds: Option<RectU16>,
 }
 
 /// Recorded rectangle and its paint.
@@ -68,8 +71,12 @@ pub(crate) struct RecordedRect {
 }
 
 impl RecordedDraw {
-    fn new_path(strips: Range<usize>, paint: Paint) -> Self {
-        Self::Path(RecordedPath { strips, paint })
+    fn new_path(strips: Range<usize>, paint: Paint, rect_bounds: Option<RectU16>) -> Self {
+        Self::Path(RecordedPath {
+            strips,
+            paint,
+            rect_bounds,
+        })
     }
 
     fn new_rect(rect: Rect, paint: Paint) -> Self {
@@ -77,11 +84,72 @@ impl RecordedDraw {
     }
 }
 
+/// The pixels a rectangle touches, snapped out to whole tiles.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "recorded fast rectangles are clipped to the u16 viewport; a path's casts saturate"
+)]
+fn snapped_bounds(rect: Rect) -> Option<RectU16> {
+    (!rect.is_zero_area()).then(|| {
+        RectU16::new(
+            rect.x0.floor() as u16,
+            rect.y0.floor() as u16,
+            rect.x1.ceil() as u16,
+            rect.y1.ceil() as u16,
+        )
+        .snap_to_tile_coordinates()
+    })
+}
+
+/// The rectangle a path fills when the path is one axis-aligned rectangle: any starting corner,
+/// either winding, with or without a line back to the start and a close. A fill closes an open
+/// path, so every form fills the same pixels as the rectangle.
+#[cfg(feature = "ahcut")]
+fn axis_aligned_rect(path: &BezPath) -> Option<Rect> {
+    use vello_common::kurbo::PathEl;
+    let elements = path.elements();
+    let elements = match elements {
+        [open @ .., PathEl::ClosePath] => open,
+        _ => elements,
+    };
+    let (a, b, c, d) = match elements {
+        [
+            PathEl::MoveTo(a),
+            PathEl::LineTo(b),
+            PathEl::LineTo(c),
+            PathEl::LineTo(d),
+        ] => (*a, *b, *c, *d),
+        [
+            PathEl::MoveTo(a),
+            PathEl::LineTo(b),
+            PathEl::LineTo(c),
+            PathEl::LineTo(d),
+            PathEl::LineTo(back),
+        ] if back == a => (*a, *b, *c, *d),
+        _ => return None,
+    };
+    let across = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
+    let down = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
+    (across || down).then(|| Rect::from_points(a, c))
+}
+
+/// The bounds a recorded rectangle would report for a path that is one, under a transform the
+/// rectangle fast path takes (ahcut #1536): a filter over the path then gets the region it gets
+/// over the rectangle.
+#[cfg(feature = "ahcut")]
+fn rect_path_bounds(
+    path: &BezPath,
+    transform: &Affine,
+    aliasing_threshold: Option<u8>,
+) -> Option<RectU16> {
+    snapped_bounds(into_fast_path_rect(
+        axis_aligned_rect(path)?,
+        transform,
+        aliasing_threshold,
+    )?)
+}
+
 impl Drawable for RecordedDraw {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "recorded fast rectangles are clipped to the u16 viewport"
-    )]
     fn bbox(&self, strips: &[Strip]) -> Option<RectU16> {
         match self {
             // TODO: The bbox trait should take a reference to _all_ strips, and then we select
@@ -89,20 +157,9 @@ impl Drawable for RecordedDraw {
             // to slice the strips correctly themselves.
             // TODO: We also should just compute the bbox during strip generation instead of
             // recomputing it here.
-            Self::Path(_) => strip_bbox(strips),
-            Self::Rect(rect) => {
-                let rect = rect.rect;
-
-                (!rect.is_zero_area()).then(|| {
-                    RectU16::new(
-                        rect.x0.floor() as u16,
-                        rect.y0.floor() as u16,
-                        rect.x1.ceil() as u16,
-                        rect.y1.ceil() as u16,
-                    )
-                    .snap_to_tile_coordinates()
-                })
-            }
+            Self::Path(path) => strip_bbox(strips)
+                .map(|bbox| path.rect_bounds.map_or(bbox, |rect| bbox.intersect(rect))),
+            Self::Rect(rect) => snapped_bounds(rect.rect),
         }
     }
 
@@ -373,12 +430,18 @@ impl Scene {
             let Some(paint) = ctx.encode_current_paint() else {
                 return;
             };
-            ctx.fill_path_with(
+            let transform = ctx.effective_path_transform();
+            #[cfg(feature = "ahcut")]
+            let rect_bounds = rect_path_bounds(path, &transform, ctx.aliasing_threshold);
+            #[cfg(not(feature = "ahcut"))]
+            let rect_bounds = None;
+            ctx.fill_path_within(
                 path,
-                ctx.effective_path_transform(),
+                transform,
                 ctx.render_state.fill_rule,
                 paint,
                 ctx.aliasing_threshold,
+                rect_bounds,
             );
         });
     }
@@ -392,16 +455,33 @@ impl Scene {
         paint: Paint,
         aliasing_threshold: Option<u8>,
     ) {
-        self.record_generated_path(paint, |strip_generator, strip_storage, clip_path| {
-            strip_generator.generate_filled_path(
-                path,
-                fill_rule,
-                transform,
-                aliasing_threshold,
-                strip_storage,
-                clip_path.map(|clip| clip.path),
-            );
-        });
+        self.fill_path_within(path, transform, fill_rule, paint, aliasing_threshold, None);
+    }
+
+    /// [`Self::fill_path_with`], the draw reporting `rect_bounds` cut to its strips when given.
+    fn fill_path_within(
+        &mut self,
+        path: &BezPath,
+        transform: Affine,
+        fill_rule: Fill,
+        paint: Paint,
+        aliasing_threshold: Option<u8>,
+        rect_bounds: Option<RectU16>,
+    ) {
+        self.record_generated_path_within(
+            paint,
+            rect_bounds,
+            |strip_generator, strip_storage, clip_path| {
+                strip_generator.generate_filled_path(
+                    path,
+                    fill_rule,
+                    transform,
+                    aliasing_threshold,
+                    strip_storage,
+                    clip_path.map(|clip| clip.path),
+                );
+            },
+        );
     }
 
     /// Push a new clip path to the clip stack.
@@ -538,6 +618,17 @@ impl Scene {
     where
         F: FnOnce(&mut StripGenerator, &mut StripStorage, Option<ClipRef<'_>>),
     {
+        self.record_generated_path_within(paint, None, generate);
+    }
+
+    fn record_generated_path_within<F>(
+        &mut self,
+        paint: Paint,
+        rect_bounds: Option<RectU16>,
+        generate: F,
+    ) where
+        F: FnOnce(&mut StripGenerator, &mut StripStorage, Option<ClipRef<'_>>),
+    {
         let strips = {
             let mut strip_storage = self.strip_storage.borrow_mut();
             let strip_start = strip_storage.strips.len();
@@ -552,7 +643,7 @@ impl Scene {
             return;
         }
 
-        let draw = RecordedDraw::new_path(strips.clone(), paint);
+        let draw = RecordedDraw::new_path(strips.clone(), paint, rect_bounds);
         let strip_storage = self.strip_storage.borrow();
         self.recorder.push_draw(draw, &strip_storage.strips[strips]);
     }
@@ -1219,5 +1310,283 @@ mod tests {
             .unwrap();
 
         assert!(resources.glyph_resources.is_some());
+    }
+}
+
+#[cfg(all(test, feature = "ahcut"))]
+mod rectangle_path_tests {
+    use super::{RecordedDraw, Scene, axis_aligned_rect};
+    use alloc::vec::Vec;
+    use vello_common::geometry::RectU16;
+    use vello_common::kurbo::{Affine, BezPath, Point, Rect, Shape};
+    use vello_common::record::Drawable;
+    use vello_common::strip::{Strip, visit_strip_fill_segments};
+    use vello_common::strip_generator::StripStorage;
+    use vello_common::tile::Tile;
+    use vello_common::util::strip_bbox;
+
+    /// One axis-aligned rectangle written as a path in every form: four starting corners, both
+    /// windings, with or without a line back to the start, with or without a close.
+    fn rectangle_paths(rect: Rect) -> Vec<BezPath> {
+        (0..32).map(|form| rectangle_path(rect, form)).collect()
+    }
+
+    /// Form `form` (0..32) of [`rectangle_paths`].
+    fn rectangle_path(rect: Rect, form: usize) -> BezPath {
+        let corners = [
+            Point::new(rect.x0, rect.y0),
+            Point::new(rect.x1, rect.y0),
+            Point::new(rect.x1, rect.y1),
+            Point::new(rect.x0, rect.y1),
+        ];
+        let start = form % 4;
+        // A step of 3 walks the corners backwards: the other winding.
+        let step = if (form / 4).is_multiple_of(2) { 1 } else { 3 };
+        let back = form / 8 % 2 == 1;
+        let close = form / 16 % 2 == 1;
+        let mut path = BezPath::new();
+        path.move_to(corners[start]);
+        for i in 1..4 {
+            path.line_to(corners[(start + i * step) % 4]);
+        }
+        if back {
+            path.line_to(corners[start]);
+        }
+        if close {
+            path.close_path();
+        }
+        path
+    }
+
+    /// Edges on the 4-pixel tile grid, where a path's strips reach one tile further, and off it.
+    const RECTS: [Rect; 2] = [
+        Rect::new(120.0, 44.0, 136.0, 52.0),
+        Rect::new(118.5, 43.25, 137.75, 50.5),
+    ];
+
+    /// What the first draw of a scene reports and paints.
+    struct FirstDraw {
+        /// The draw's bounds.
+        bbox: RectU16,
+        /// The bounds of its strips.
+        reach: RectU16,
+        /// Every pixel its strips cover.
+        pixels: Vec<(u16, u16)>,
+        /// Whether it recorded rectangle bounds.
+        bounded: bool,
+    }
+
+    /// The first draw a scene recorded, if it has strips.
+    fn first_draw(scene: &Scene) -> Option<FirstDraw> {
+        let draw = scene.recorder.draws.first()?;
+        let storage = scene.strip_storage.borrow();
+        let RecordedDraw::Path(path) = draw else {
+            panic!("a path fill recorded a rectangle draw");
+        };
+        let strips = &storage.strips[path.strips.clone()];
+        Some(FirstDraw {
+            bbox: draw.bbox(strips)?,
+            reach: strip_bbox(strips)?,
+            pixels: covered(&storage, strips),
+            bounded: path.rect_bounds.is_some(),
+        })
+    }
+
+    /// Every pixel the strips give a coverage above zero.
+    fn covered(storage: &StripStorage, strips: &[Strip]) -> Vec<(u16, u16)> {
+        let all = RectU16::new(
+            0,
+            0,
+            u16::MAX.div_ceil(Tile::WIDTH),
+            u16::MAX.div_ceil(Tile::HEIGHT),
+        );
+        let mut pixels = Vec::new();
+        visit_strip_fill_segments(
+            strips,
+            all,
+            &mut pixels,
+            |pixels, segment| {
+                for x in segment.x0()..segment.x1() {
+                    for row in 0..Tile::HEIGHT {
+                        let index = segment.alpha_idx as usize
+                            + usize::from(x - segment.x0()) * usize::from(Tile::HEIGHT)
+                            + usize::from(row);
+                        if storage.alphas[index] != 0 {
+                            pixels.push((x, segment.tile_y * Tile::HEIGHT + row));
+                        }
+                    }
+                }
+            },
+            |pixels, segment| {
+                for x in segment.x0()..segment.x1() {
+                    for row in 0..Tile::HEIGHT {
+                        pixels.push((x, segment.tile_y * Tile::HEIGHT + row));
+                    }
+                }
+            },
+        );
+        pixels
+    }
+
+    #[test]
+    fn every_form_of_a_rectangle_path_is_that_rectangle() {
+        for rect in RECTS {
+            let paths = rectangle_paths(rect);
+            assert_eq!(paths.len(), 32, "4 corners, 2 windings, 4 endings");
+            for path in &paths {
+                assert_eq!(axis_aligned_rect(path), Some(rect), "{path:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_paths_are_not_rectangles() {
+        let mut triangle = BezPath::new();
+        triangle.move_to((0.0, 0.0));
+        triangle.line_to((8.0, 0.0));
+        triangle.line_to((8.0, 8.0));
+        triangle.close_path();
+        let mut ell = BezPath::new();
+        ell.move_to((0.0, 0.0));
+        ell.line_to((8.0, 0.0));
+        ell.line_to((8.0, 4.0));
+        ell.line_to((4.0, 4.0));
+        ell.line_to((4.0, 8.0));
+        ell.line_to((0.0, 8.0));
+        ell.close_path();
+        let mut diamond = BezPath::new();
+        diamond.move_to((4.0, 0.0));
+        diamond.line_to((8.0, 4.0));
+        diamond.line_to((4.0, 8.0));
+        diamond.line_to((0.0, 4.0));
+        diamond.close_path();
+        let mut skewed = BezPath::new();
+        skewed.move_to((0.0, 0.0));
+        skewed.line_to((8.0, 0.0));
+        skewed.line_to((8.0, 8.0));
+        skewed.line_to((1.0, 8.0));
+        skewed.close_path();
+        let mut curved = BezPath::new();
+        curved.move_to((0.0, 0.0));
+        curved.line_to((8.0, 0.0));
+        curved.quad_to((9.0, 4.0), (8.0, 8.0));
+        curved.line_to((0.0, 8.0));
+        curved.close_path();
+        let mut not_back = BezPath::new();
+        not_back.move_to((0.0, 0.0));
+        not_back.line_to((8.0, 0.0));
+        not_back.line_to((8.0, 8.0));
+        not_back.line_to((0.0, 8.0));
+        not_back.line_to((0.0, 1.0));
+        not_back.close_path();
+        let mut two = Rect::new(0.0, 0.0, 4.0, 4.0).to_path(0.1);
+        two.extend(Rect::new(8.0, 0.0, 12.0, 4.0).to_path(0.1));
+        for path in [triangle, ell, diamond, skewed, curved, not_back, two] {
+            assert_eq!(axis_aligned_rect(&path), None, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_rectangle_path_reports_its_rectangles_bounds() {
+        for rect in RECTS {
+            let mut by_rect = Scene::new(257, 97);
+            by_rect.fill_rect(&rect);
+            let expected = by_rect.recorder.draws[0].bbox(&[]);
+            for path in rectangle_paths(rect) {
+                let mut by_path = Scene::new(257, 97);
+                by_path.fill_path(&path);
+                let FirstDraw { bbox, bounded, .. } = first_draw(&by_path).expect("the path drew");
+                assert!(bounded, "{path:?}: no rectangle bounds");
+                assert_eq!(Some(bbox), expected, "{path:?}");
+            }
+        }
+        // On the tile grid the strips reach the tile past the right edge; the draw does not.
+        let mut on_grid = Scene::new(257, 97);
+        on_grid.fill_path(&RECTS[0].to_path(0.1));
+        let FirstDraw { bbox, reach, .. } = first_draw(&on_grid).expect("the path drew");
+        assert_eq!(
+            bbox,
+            RectU16::new(120, 44, 136, 52),
+            "the rectangle's tiles"
+        );
+        assert_eq!(reach, RectU16::new(120, 44, 140, 52), "the strips' tiles");
+    }
+
+    /// A step of a fixed linear congruential sequence, below `n`.
+    fn below(state: &mut u64, n: usize) -> usize {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(*state >> 33).expect("31 bits fit a usize") % n
+    }
+
+    /// A coordinate below `limit`: fractional, on a pixel line or on a tile line.
+    fn coordinate(state: &mut u64, limit: usize) -> f64 {
+        let whole = below(state, limit) as f64;
+        match below(state, 3) {
+            0 => whole + below(state, 64) as f64 / 64.0,
+            1 => whole,
+            _ => (whole / 4.0).floor() * 4.0,
+        }
+    }
+
+    /// A side length: empty, sub-pixel or up to `limit`.
+    fn side(state: &mut u64, limit: usize) -> f64 {
+        match below(state, 4) {
+            0 => 0.0,
+            1 => below(state, 64) as f64 / 64.0,
+            _ => coordinate(state, limit),
+        }
+    }
+
+    /// The bounds only ever cut strips that cover nothing, so culling by them changes no pixel:
+    /// random rectangles, fractional and on pixel and tile lines, sub-pixel and empty, under
+    /// identity, flipping and scaling transforms, each in a random form.
+    #[test]
+    fn rectangle_bounds_hold_every_covered_pixel() {
+        let mut state = 0x1536_u64;
+        let transforms = [
+            Affine::IDENTITY,
+            Affine::new([-1.0, 0.0, 0.0, 1.0, 256.0, 0.0]),
+            Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 256.0]),
+            Affine::new([-1.0, 0.0, 0.0, -1.0, 256.0, 256.0]),
+            Affine::new([2.0, 0.0, 0.0, 0.5, 0.0, 0.0]),
+            Affine::new([-0.5, 0.0, 0.0, 2.0, 256.0, 0.0]),
+        ];
+        let (mut drawn, mut cut) = (0, 0);
+        for _ in 0..3000 {
+            let (x0, y0) = (coordinate(&mut state, 110), coordinate(&mut state, 110));
+            let (w, h) = (side(&mut state, 24), side(&mut state, 24));
+            let rect = Rect::new(x0, y0, x0 + w, y0 + h);
+            let transform = transforms[below(&mut state, transforms.len())];
+            let path = rectangle_path(rect, below(&mut state, 32));
+            let mut scene = Scene::new(256, 256);
+            scene.set_transform(transform);
+            scene.fill_path(&path);
+            let Some(FirstDraw {
+                bbox,
+                reach,
+                pixels,
+                bounded,
+            }) = first_draw(&scene)
+            else {
+                continue;
+            };
+            // An empty rectangle has no bounds to report; whatever strips it made keep theirs.
+            assert!(
+                bounded || rect.is_zero_area(),
+                "{rect:?} under {transform:?}: no rectangle bounds"
+            );
+            for (x, y) in pixels {
+                assert!(
+                    bbox.x0 <= x && x < bbox.x1 && bbox.y0 <= y && y < bbox.y1,
+                    "{rect:?} under {transform:?}: ({x}, {y}) is covered outside {bbox:?}"
+                );
+            }
+            drawn += 1;
+            cut += usize::from(bbox != reach);
+        }
+        assert!(drawn > 1000, "only {drawn} rectangles drew");
+        assert!(cut > 0, "no rectangle's strips reached past its bounds");
     }
 }
