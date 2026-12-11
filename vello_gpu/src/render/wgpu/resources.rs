@@ -5,6 +5,8 @@
 
 use crate::draw::EXTERNAL_TEXTURE_SLOT_COUNT;
 use crate::render::wgpu::passes::Programs;
+#[cfg(feature = "ahcut")]
+use crate::render::wgpu::passes::filter::HalfFloatTexture;
 use crate::render::wgpu::passes::filter::{
     FilterPairBindGroups, create_filter_original_texture_bind_group,
 };
@@ -269,6 +271,9 @@ pub(crate) struct GpuResources {
     pub(crate) layer_textures: [Vec<TextureView>; 2],
     /// Scratch texture.
     pub(crate) scratch_texture: Option<ScratchTexture<TextureView>>,
+    /// Textures for the filter passes before a filter's last, by layer parity, created when first needed.
+    #[cfg(feature = "ahcut")]
+    pub(crate) half_float_pair: [Option<HalfFloatTexture>; 2],
     /// Filter bind group.
     pub(crate) filter_original_bind_group: BindGroup,
     /// Copy bind group.
@@ -398,6 +403,8 @@ impl GpuResources {
         Self {
             layer_textures,
             scratch_texture,
+            #[cfg(feature = "ahcut")]
+            half_float_pair: [None, None],
             filter_original_bind_group,
             scratch_copy_bind_group,
             layer_config_buffer,

@@ -486,6 +486,12 @@ pub(crate) struct FilterPassPlan {
     copy_pass: Vec<GpuCopyInstance>,
     /// Filter instances grouped by their index in each filter's pass sequence.
     steps: RetainVec<Vec<FilterInstanceData>>,
+    /// The instances of `steps` that are not the last pass of their filter, by step.
+    #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+    between: RetainVec<Vec<FilterInstanceData>>,
+    /// The instances of `steps` that are the last pass of their filter, by step.
+    #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+    last: RetainVec<Vec<FilterInstanceData>>,
 }
 
 impl FilterPassPlan {
@@ -529,11 +535,39 @@ impl FilterPassPlan {
             }
 
             builder.ensure_result_in_original();
+            #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+            builder.mark_last_pass();
         }
     }
 
     pub(crate) fn steps(&self) -> impl Iterator<Item = &[FilterInstanceData]> {
         self.steps.as_slice().iter().map(Vec::as_slice)
+    }
+
+    /// Each step's instances as `(between, last)`: the passes that hand their result to a later pass of the
+    /// same filter, and the passes that leave a filter's result in its original region.
+    ///
+    /// A filter has no pass or at least two, so its first pass (step 0) is never its last, and a pass at
+    /// a later step always reads what that filter's previous pass wrote as a `between` pass.
+    #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+    pub(crate) fn split_steps(
+        &self,
+    ) -> impl Iterator<Item = (&[FilterInstanceData], &[FilterInstanceData])> {
+        debug_assert!(
+            self.between.len() == self.steps.len()
+                && self.last.len() == self.steps.len()
+                && self
+                    .steps()
+                    .zip(self.between.as_slice())
+                    .zip(self.last.as_slice())
+                    .all(|((all, between), last)| all.len() == between.len() + last.len()),
+            "the split holds every instance of each step"
+        );
+        self.between
+            .as_slice()
+            .iter()
+            .zip(self.last.as_slice())
+            .map(|(between, last)| (between.as_slice(), last.as_slice()))
     }
 
     pub(crate) fn copy_pass(&self) -> Option<&[GpuCopyInstance]> {
@@ -543,11 +577,21 @@ impl FilterPassPlan {
     fn clear(&mut self) {
         self.steps.clear();
         self.copy_pass.clear();
+        #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+        {
+            self.between.clear();
+            self.last.clear();
+        }
     }
 
     fn step_mut(&mut self, step: usize) -> &mut Vec<FilterInstanceData> {
         if self.steps.len() <= step {
             self.steps.resize_with(step + 1, Vec::new);
+            #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+            {
+                self.between.resize_with(step + 1, Vec::new);
+                self.last.resize_with(step + 1, Vec::new);
+            }
         }
 
         &mut self.steps[step]
@@ -617,7 +661,7 @@ impl<'a> FilterPassBuilder<'a> {
         let rect_origin = |rect: RectU16| pack_u16_pair(rect.x0, rect.y0);
         let size = |size: SizeU16| pack_u16_pair(size.width(), size.height());
 
-        self.passes.step_mut(self.step).push(FilterInstanceData {
+        let instance = FilterInstanceData {
             source_origin: rect_origin(source_rect),
             source_size: size(source_size),
             dest_origin: rect_origin(dest_rect),
@@ -627,10 +671,25 @@ impl<'a> FilterPassBuilder<'a> {
             original_origin: rect_origin(original.rect),
             original_size: pack_u16_pair(original.rect.width(), original.rect.height()),
             filter_pass_kind: kind,
-        });
+        };
+        self.passes.step_mut(self.step).push(instance);
+        #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+        self.passes.between[self.step].push(instance);
 
         self.step += 1;
         self.current_is_original = !self.current_is_original;
+    }
+
+    /// Moves the filter's final pass, the one just emitted, from `between` to `last`.
+    #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+    fn mark_last_pass(&mut self) {
+        let Some(step) = self.step.checked_sub(1) else {
+            return;
+        };
+        let last = self.passes.between[step]
+            .pop()
+            .expect("a filter's last pass is the latest instance of its step");
+        self.passes.last[step].push(last);
     }
 
     /// Apply the passes of a blur: the per-axis decimation levels, one convolution per
@@ -877,6 +936,65 @@ mod tests {
                 alloc::vec![(1, pass_kind::UPSCALE), (2, pass_kind::UPSCALE)],
                 alloc::vec![(2, pass_kind::UPSCALE)],
                 alloc::vec![(2, pass_kind::COMPOSITE_DROP_SHADOW)],
+            ]
+        );
+    }
+
+    /// The split keeps every instance of `steps` and sets apart exactly one per filter: its final pass,
+    /// at the step where that filter ends.
+    #[cfg(all(feature = "ahcut", feature = "wgpu"))]
+    #[test]
+    fn split_steps_set_apart_each_filters_final_pass() {
+        let mut plan = FilterPassPlan::default();
+        plan.init(
+            [
+                filter_op(gpu_offset(), 0),
+                filter_op(gpu_blur(8.0), 1),
+                filter_op(gpu_shadow(), 2),
+            ],
+            SizeU16::new(64),
+        );
+        let layout = |instances: &[FilterInstanceData]| -> Vec<(u32, u32)> {
+            instances
+                .iter()
+                .map(|instance| (instance.filter_data_offset, instance.filter_pass_kind))
+                .collect()
+        };
+        let all = step_layout(&plan);
+        let split: Vec<_> = plan
+            .split_steps()
+            .map(|(between, last)| (layout(between), layout(last)))
+            .collect();
+        assert_eq!(split.len(), all.len());
+        let mut last = Vec::new();
+        for (step, ((between, step_last), all)) in split.into_iter().zip(all).enumerate() {
+            let rest: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|pass| !step_last.contains(pass))
+                .collect();
+            assert_eq!(between, rest, "step {step}");
+            last.extend(step_last.into_iter().map(|pass| (step, pass)));
+        }
+        assert_eq!(
+            last,
+            [
+                (1, (0, pass_kind::COPY)),
+                (5, (1, pass_kind::UPSCALE)),
+                (7, (2, pass_kind::COMPOSITE_DROP_SHADOW)),
+            ]
+        );
+
+        plan.init([filter_op(gpu_offset(), 0)], SizeU16::new(64));
+        let split: Vec<_> = plan
+            .split_steps()
+            .map(|(between, last)| (layout(between), layout(last)))
+            .collect();
+        assert_eq!(
+            split,
+            [
+                (alloc::vec![(0, pass_kind::OFFSET)], alloc::vec![]),
+                (alloc::vec![], alloc::vec![(0, pass_kind::COPY)]),
             ]
         );
     }
