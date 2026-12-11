@@ -496,8 +496,9 @@ pub(crate) struct HalfFloatTexture {
     input: BindGroup,
 }
 
-/// The most one texture of the half-float pair grows to by holding several filters' windows:
-/// the explainer's scratch budget for one filter (explainer-native `FILTER_SCRATCH_BYTES`).
+/// The most one texture of the half-float pair grows to by holding several filters' windows. It
+/// bounds how far the pair grows past the filter it is drawing, not what a filter may allocate: a
+/// window larger than this still gets a texture of its own size (`pair_texture_size`).
 #[cfg(feature = "ahcut")]
 const PAIR_TEXTURE_BYTES: u64 = 64 * 1024 * 1024;
 
