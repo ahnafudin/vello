@@ -649,7 +649,9 @@ impl Scene {
         let strip_storage = self.strip_storage.borrow();
         let strips = &strip_storage.strips[strips];
         #[cfg(feature = "ahcut")]
-        if self.recorder.recording_filter_source() {
+        // Keep a recognized rectangle path on the rect draw's snapped geometry. The strip
+        // quantizes subpixel coverage before the rect pipeline does.
+        if rect_bounds.is_none() && self.recorder.recording_filter_source() {
             let bounds = filter_ink::bounds(strips, &strip_storage.alphas);
             self.recorder.push_draw_with_coverage(draw, bounds);
             return;
@@ -1519,6 +1521,39 @@ mod rectangle_path_tests {
             "the rectangle's tiles"
         );
         assert_eq!(reach, RectU16::new(120, 44, 140, 52), "the strips' tiles");
+    }
+
+    #[test]
+    fn filter_source_matches_rect_paths_at_subpixel_tile_edges() {
+        use vello_common::filter_effects::{Filter, FilterPrimitive};
+
+        let draw = |rect: Rect, path: Option<&BezPath>| {
+            let mut scene = Scene::new(257, 97);
+            scene.push_filter_layer(Filter::from_primitive(FilterPrimitive::GaussianBlurXY {
+                std_deviation: [8.0, 8.0],
+                linear_rgb: true,
+            }));
+            if let Some(path) = path {
+                scene.fill_path(path);
+            } else {
+                scene.fill_rect(&rect);
+            }
+            scene.pop_layer();
+            scene.recorder.layers[0].bbox
+        };
+        for delta in [1e-4, 1.0 / 1024.0] {
+            for rect in [
+                Rect::new(120.0 - delta, 44.0, 136.0, 52.0),
+                Rect::new(120.0, 44.0, 136.0 + delta, 52.0),
+                Rect::new(120.0, 44.0 - delta, 136.0, 52.0),
+                Rect::new(120.0, 44.0, 136.0, 52.0 + delta),
+            ] {
+                let by_rect = draw(rect, None);
+                for (form, path) in rectangle_paths(rect).iter().enumerate() {
+                    assert_eq!(draw(rect, Some(path)), by_rect, "{rect:?} form {form}");
+                }
+            }
+        }
     }
 
     /// A step of a fixed linear congruential sequence, below `n`.
