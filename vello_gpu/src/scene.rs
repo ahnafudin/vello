@@ -4,6 +4,8 @@
 //! Basic render operations.
 
 mod filter_clip;
+#[cfg(feature = "ahcut")]
+mod filter_ink;
 mod gaussian_chain;
 
 #[cfg(feature = "text")]
@@ -645,7 +647,14 @@ impl Scene {
 
         let draw = RecordedDraw::new_path(strips.clone(), paint, rect_bounds);
         let strip_storage = self.strip_storage.borrow();
-        self.recorder.push_draw(draw, &strip_storage.strips[strips]);
+        let strips = &strip_storage.strips[strips];
+        #[cfg(feature = "ahcut")]
+        if self.recorder.recording_filter_source() {
+            let bounds = filter_ink::bounds(strips, &strip_storage.alphas);
+            self.recorder.push_draw_with_coverage(draw, bounds);
+            return;
+        }
+        self.recorder.push_draw(draw, strips);
     }
 
     fn fast_rect_bounds(&self, rect: &Rect) -> Option<Rect> {

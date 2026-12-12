@@ -239,6 +239,18 @@ impl<D> CommandRecorder<D> {
         !self.layer_stack.is_empty()
     }
 
+    /// Whether the active layer is a filter or supplies content to an open filter.
+    #[cfg(feature = "ahcut")]
+    pub fn recording_filter_source(&self) -> bool {
+        !self.filter_layers.is_empty()
+            && self.layer_stack.iter().rev().any(|open| {
+                matches!(
+                    self.layers[open.id as usize].kind,
+                    RecordedLayerKind::Filter { .. }
+                )
+            })
+    }
+
     /// Reset the command recorder.
     #[inline]
     pub fn reset(&mut self, width: u16, height: u16) {
@@ -424,6 +436,16 @@ impl<D: Drawable> CommandRecorder<D> {
     /// Push a draw command.
     #[inline]
     pub fn push_draw(&mut self, draw: D, strips: &[Strip]) {
+        self.record_draw(draw, |draw| draw.bbox(strips));
+    }
+
+    /// Push a draw using the backend's tile bounds measured from raster coverage.
+    #[cfg(feature = "ahcut")]
+    pub fn push_draw_with_coverage(&mut self, draw: D, bounds: Option<RectU16>) {
+        self.record_draw(draw, |_| bounds);
+    }
+
+    fn record_draw(&mut self, draw: D, bounds: impl FnOnce(&D) -> Option<RectU16>) {
         if self.active_layer.is_none()
             && draw
                 .blend_mode()
@@ -432,7 +454,7 @@ impl<D: Drawable> CommandRecorder<D> {
             self.root_is_blend_target = true;
         }
 
-        self.record_bbox(|| draw.bbox(strips));
+        self.record_bbox(|| bounds(&draw));
         let draw_idx = self.draws.len() as u32;
         self.draws.push(draw);
 
